@@ -10,6 +10,48 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <optional>
+#include <stdexcept>
+
+namespace {
+
+/// Пишет весь буфер. 0 при успехе, иначе errno.
+int write_all(int fd, std::string_view bytes) {
+    while (!bytes.empty()) {
+        auto const n = ::write(fd, bytes.data(), bytes.size());
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return errno;
+        }
+        if (n == 0) {
+            return EIO;
+        }
+        bytes.remove_prefix(static_cast<std::size_t>(n));
+    }
+    return 0;
+}
+
+/// Целый номер участника. Пусто, если в строке не только число.
+std::optional<int> member_id(std::string const &text) {
+    if (text.empty()) {
+        return std::nullopt;
+    }
+    try {
+        std::size_t idx = 0;
+        int const id = std::stoi(text, &idx);
+        if (idx != text.size()) {
+            return std::nullopt;
+        }
+        return id;
+    } catch (std::logic_error const &) {
+        return std::nullopt;
+    }
+}
+
+} // namespace
 
 TSGBilling::TSGBilling(std::string file_cfg_path) : m_file_cfg{std::move(file_cfg_path)} {
     // вне systemd (Docker, терминал) syslog может отсутствовать: дублируем записи в stderr
@@ -38,8 +80,28 @@ TSGBilling::TSGBilling(std::string file_cfg_path) : m_file_cfg{std::move(file_cf
     syslog(LOG_INFO, "Получены настройки:\n%s", cfg.dump(1).c_str());
 }
 void TSGBilling::run() {
+    m_server.set_exception_handler([this](httplib::Request const &, httplib::Response &res, std::exception_ptr ep) {
+        std::string what = "неизвестная ошибка";
+        try {
+            if (ep) {
+                std::rethrow_exception(ep);
+            }
+        } catch (std::exception const &ex) {
+            what = ex.what();
+        } catch (...) {
+        }
+        res.status = 500;
+        res.set_content(build_error_page(what), "text/html; charset=utf-8");
+    });
+
+    auto const not_found = [this](httplib::Response &res) {
+        res.status = 404;
+        res.set_content(build_error_page("Участник не найден"), "text/html; charset=utf-8");
+    };
+
     m_server.Get("/", [this](httplib::Request const &req, httplib::Response &res) {
         syslog(LOG_INFO, "Поступил запрос('/') от %s:%d на %s:%d", req.remote_addr.c_str(), req.remote_port, req.local_addr.c_str(), req.local_port);
+        std::lock_guard lock{m_members_mu};
         load_users();
         res.set_content(build_index_page(), "text/html; charset=utf-8");
     });
@@ -57,6 +119,8 @@ void TSGBilling::run() {
     m_server.Post("/add", [this](const httplib::Request &req, httplib::Response &res) {
         syslog(LOG_INFO, "Поступил запрос('/add') от %s:%d на %s:%d", req.remote_addr.c_str(), req.remote_port, req.local_addr.c_str(),
                req.local_port);
+        std::lock_guard lock{m_members_mu};
+        load_users();
         Member m;
         auto const it = std::ranges::max_element(m_members, [](Member const &a, Member const &b) { return a.id < b.id; });
         if (it != m_members.end()) {
@@ -78,88 +142,103 @@ void TSGBilling::run() {
         res.set_redirect("/");
     });
 
-    m_server.Get("/edit", [this](const httplib::Request &req, httplib::Response &res) {
+    m_server.Get("/edit", [this, not_found](const httplib::Request &req, httplib::Response &res) {
         syslog(LOG_INFO, "Поступил запрос('/edit') от %s:%d на %s:%d", req.remote_addr.c_str(), req.remote_port, req.local_addr.c_str(),
                req.local_port);
+        std::lock_guard lock{m_members_mu};
+        load_users();
         if (!req.has_param("id")) {
-            res.status = 404;
-            res.set_content("Участник не найден", "text/plain; charset=utf-8");
+            not_found(res);
             return;
         }
 
-        int id = std::stoi(req.get_param_value("id"));
-        auto it = std::ranges::find_if(m_members, [&id](const Member &member) { return member.id == id; });
-        if (it != m_members.end()) {
-            res.set_content(build_edit_page(*it), "text/html; charset=utf-8");
-
-        } else {
-            res.status = 404;
-            res.set_content("Участник не найден", "text/plain; charset=utf-8");
+        auto const id = member_id(req.get_param_value("id"));
+        if (!id) {
+            not_found(res);
             return;
         }
+        auto it = std::ranges::find_if(m_members, [&id](const Member &member) { return member.id == *id; });
+        if (it == m_members.end()) {
+            not_found(res);
+            return;
+        }
+        res.set_content(build_edit_page(*it), "text/html; charset=utf-8");
     });
 
-    m_server.Post("/update", [this](const httplib::Request &req, httplib::Response &res) {
+    m_server.Post("/update", [this, not_found](const httplib::Request &req, httplib::Response &res) {
         syslog(LOG_INFO, "Поступил запрос('/update') от %s:%d на %s:%d", req.remote_addr.c_str(), req.remote_port, req.local_addr.c_str(),
                req.local_port);
+        std::lock_guard lock{m_members_mu};
+        load_users();
         if (!req.has_param("id")) {
-            res.status = 404;
-            res.set_content("Участник не найден", "text/plain; charset=utf-8");
+            not_found(res);
             return;
         }
 
-        int id = std::stoi(req.get_param_value("id"));
-        auto it = std::ranges::find_if(m_members, [&id](const Member &member) { return member.id == id; });
-        if (it != m_members.end()) {
-            it->fio = req.get_param_value("fio");
-            it->area = to_double(req.get_param_value("area"));
-            it->address = req.get_param_value("address");
-            it->account = req.get_param_value("account");
-            it->contribution = to_double(req.get_param_value("contribution"));
-            it->recalculation = to_double(req.get_param_value("recalculation"));
-            it->debt = to_double(req.get_param_value("debt"));
-
-            save_data();
-            res.set_redirect("/");
-        } else {
-            res.status = 404;
-            res.set_content("Участник не найден", "text/plain; charset=utf-8");
+        auto const id = member_id(req.get_param_value("id"));
+        if (!id) {
+            not_found(res);
             return;
         }
+        auto it = std::ranges::find_if(m_members, [&id](const Member &member) { return member.id == *id; });
+        if (it == m_members.end()) {
+            not_found(res);
+            return;
+        }
+        it->fio = req.get_param_value("fio");
+        it->area = to_double(req.get_param_value("area"));
+        it->address = req.get_param_value("address");
+        it->account = req.get_param_value("account");
+        it->contribution = to_double(req.get_param_value("contribution"));
+        it->recalculation = to_double(req.get_param_value("recalculation"));
+        it->debt = to_double(req.get_param_value("debt"));
+
+        save_data();
+        res.set_redirect("/");
     });
 
     m_server.Get("/delete", [this](const httplib::Request &req, httplib::Response &res) {
         syslog(LOG_INFO, "Поступил запрос('/delete') от %s:%d на %s:%d", req.remote_addr.c_str(), req.remote_port, req.local_addr.c_str(),
                req.local_port);
+        std::lock_guard lock{m_members_mu};
+        load_users();
         if (req.has_param("id")) {
-            int id = std::stoi(req.get_param_value("id"));
-            m_members.erase(std::ranges::remove_if(m_members, [id](const Member &m) { return m.id == id; }).begin(), m_members.end());
-            save_data();
+            if (auto const id = member_id(req.get_param_value("id"))) {
+                auto const removed = std::ranges::remove_if(m_members, [&id](const Member &m) { return m.id == *id; });
+                if (removed.begin() != m_members.end()) {
+                    m_members.erase(removed.begin(), m_members.end());
+                    save_data();
+                }
+            }
         }
         res.set_redirect("/");
     });
 
-    m_server.Get("/document", [this](const httplib::Request &req, httplib::Response &res) {
+    m_server.Get("/document", [this, not_found](const httplib::Request &req, httplib::Response &res) {
+        std::lock_guard lock{m_members_mu};
+        load_users();
         if (!req.has_param("id")) {
-            res.status = 404;
-            res.set_content("Участник не найден", "text/plain; charset=utf-8");
+            not_found(res);
             return;
         }
 
-        int id = std::stoi(req.get_param_value("id"));
-        auto it = std::ranges::find_if(m_members, [&id](const Member &member) { return member.id == id; });
-        if (it != m_members.end()) {
-            res.set_content(build_member_document(*it), "text/html; charset=utf-8");
-        } else {
-            res.status = 404;
-            res.set_content("Участник не найден", "text/plain; charset=utf-8");
+        auto const id = member_id(req.get_param_value("id"));
+        if (!id) {
+            not_found(res);
             return;
         }
+        auto it = std::ranges::find_if(m_members, [&id](const Member &member) { return member.id == *id; });
+        if (it == m_members.end()) {
+            not_found(res);
+            return;
+        }
+        res.set_content(build_member_document(*it), "text/html; charset=utf-8");
     });
 
     m_server.Get("/documents", [this](const httplib::Request &req, httplib::Response &res) {
         syslog(LOG_INFO, "Поступил запрос('/documents') от %s:%d на %s:%d", req.remote_addr.c_str(), req.remote_port, req.local_addr.c_str(),
                req.local_port);
+        std::lock_guard lock{m_members_mu};
         load_users();
         res.set_content(build_all_members_documents(), "text/html; charset=utf-8");
     });
@@ -191,6 +270,47 @@ void TSGBilling::load_users() {
 void TSGBilling::save_data() {
     auto const data = ::nlohmann::json(m_members).dump();
 
+    // каталог базы может быть закрыт на запись (postinst ставит chmod 666 только файлу).
+    // Тогда временный файл рядом создать нельзя, перезаписываем существующий.
+    auto const overwrite_existing = [&]() {
+        std::string previous;
+        if (std::ifstream in{m_config.path_db, std::ios::binary}) {
+            previous.assign(std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{});
+        }
+        syslog(LOG_WARNING, "Каталог базы недоступен для временного файла, перезаписываю %s на месте", m_config.path_db.c_str());
+        int const out = ::open(m_config.path_db.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC);
+        if (out < 0) {
+            auto const err = errno;
+            syslog(LOG_ERR, "Не могу открыть БД(%s): %s", m_config.path_db.c_str(), strerror(err));
+            throw std::runtime_error(::fmt::format("Не могу открыть БД({}): {}", m_config.path_db, strerror(err)));
+        }
+        auto const restore = [&]() {
+            if (previous.empty() || ::lseek(out, 0, SEEK_SET) < 0 || write_all(out, previous) != 0) {
+                return;
+            }
+            ::ftruncate(out, static_cast<off_t>(previous.size()));
+            ::fsync(out);
+        };
+        if (int const err = write_all(out, data)) {
+            restore();
+            ::close(out);
+            syslog(LOG_ERR, "Не могу записать БД(%s): %s", m_config.path_db.c_str(), strerror(err));
+            throw std::runtime_error(::fmt::format("Не могу записать БД({}): {}", m_config.path_db, strerror(err)));
+        }
+        if (::fsync(out) != 0) {
+            auto const err = errno;
+            ::close(out);
+            syslog(LOG_ERR, "Не могу сбросить на диск БД(%s): %s", m_config.path_db.c_str(), strerror(err));
+            throw std::runtime_error(::fmt::format("Не могу сбросить на диск БД({}): {}", m_config.path_db, strerror(err)));
+        }
+        if (::close(out) != 0) {
+            auto const err = errno;
+            syslog(LOG_ERR, "Не могу закрыть БД(%s): %s", m_config.path_db.c_str(), strerror(err));
+            throw std::runtime_error(::fmt::format("Не могу закрыть БД({}): {}", m_config.path_db, strerror(err)));
+        }
+        syslog(LOG_INFO, "Данные записаны в БД:\n%s", ::nlohmann::json(m_members).dump(2).c_str());
+    };
+
     // атомарная замена: временный файл, fsync, rename, fsync каталога; сбой не оставит базу недописанной
     auto const tmp = m_config.path_db + ".tmp";
     auto const fail = [&tmp](std::string_view action, int fd) {
@@ -204,18 +324,17 @@ void TSGBilling::save_data() {
     };
     int const fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) {
+        auto const err = errno;
+        if (err == EACCES || err == EPERM) {
+            overwrite_existing();
+            return;
+        }
+        errno = err;
         fail("создать", -1);
     }
-    std::string_view rest{data};
-    while (!rest.empty()) {
-        auto const n = ::write(fd, rest.data(), rest.size());
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            fail("записать", fd);
-        }
-        rest.remove_prefix(static_cast<std::size_t>(n));
+    if (int const err = write_all(fd, data)) {
+        errno = err;
+        fail("записать", fd);
     }
     if (::fsync(fd) != 0) {
         fail("сбросить на диск", fd);
@@ -644,6 +763,46 @@ std::string TSGBilling::html_escape(std::string_view s) const {
         }
     }
     return out;
+}
+std::string TSGBilling::build_error_page(std::string_view message) const {
+    std::ostringstream out;
+    out << R"html(<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Ошибка</title>
+<style>
+    body {
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        font-family: Cambria, serif;
+        color: #f5f5f5;
+        background: linear-gradient(135deg, #1f2a44, #243b55);
+    }
+    .box {
+        max-width: 640px;
+        margin: 24px;
+        padding: 32px;
+        border-radius: 24px;
+        background: rgba(255,255,255,0.08);
+    }
+    a { color: #fff; }
+</style>
+</head>
+<body>
+<div class="box">
+    <h1>Не удалось открыть страницу</h1>
+    <p>)html";
+    out << html_escape(message);
+    out << R"html(</p>
+    <p><a href="/">На главную</a></p>
+</div>
+</body>
+</html>)html";
+    return out.str();
 }
 std::string TSGBilling::format_money(double x) const {
     std::ostringstream out;
@@ -1242,5 +1401,16 @@ double TSGBilling::to_double(std::string_view s) const {
             t.push_back(symbol);
         }
     }
-    return std::stod(t);
+    try {
+        std::size_t idx = 0;
+        auto const value = std::stod(t, &idx);
+        if (idx != t.size()) {
+            throw std::invalid_argument("хвост");
+        }
+        return value;
+    } catch (std::invalid_argument const &) {
+        throw std::runtime_error(::fmt::format("Некорректное число «{}»", t));
+    } catch (std::out_of_range const &) {
+        throw std::runtime_error(::fmt::format("Число вне диапазона «{}»", t));
+    }
 }

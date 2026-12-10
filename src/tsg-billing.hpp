@@ -1,6 +1,7 @@
 #pragma once
 #include <httplib.h>
 
+#include <mutex>
 #include <nlohmann/json.hpp>
 
 /**
@@ -109,6 +110,13 @@ class TSGBilling {
     [[nodiscard]] std::string html_escape(std::string_view s) const;
 
     /**
+     * @brief Формирует страницу с текстом ошибки и ссылкой на главную.
+     * @param message Текст ошибки.
+     * @return HTML-код страницы.
+     */
+    [[nodiscard]] std::string build_error_page(std::string_view message) const;
+
+    /**
      * @brief Форматирует денежное значение.
      * @param x Число для форматирования.
      * @return Строка с денежным значением.
@@ -183,6 +191,7 @@ class TSGBilling {
 
     httplib::Server m_server; // 752
     Config m_config;          // 104
+    std::mutex m_members_mu;  // 40, список участников читают и пишут потоки httplib
     std::string m_file_cfg;   // 32
     members m_members;        // 24
 };
